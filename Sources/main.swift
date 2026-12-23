@@ -1,6 +1,6 @@
 // PadBridge: 맥북의 키보드·트랙패드 입력을 PadKM 동글(USB 시리얼)로 보내 아이패드를 조작한다.
 //
-// - ⌃⌥⌘P 로 "맥북 모드"와 "아이패드 모드"를 전환한다.
+// - ⌃⌥⌘P 또는 화면 가장자리 밀기로 "맥북 모드"와 "아이패드 모드"를 전환한다.
 // - 아이패드 모드에서는 입력을 맥북에 전달하지 않고 동글로만 보낸다.
 // - 동글 연결이 끊기면 자동으로 맥북 모드로 돌아온다.
 
@@ -116,6 +116,61 @@ final class Bridge {
     private var buttons: UInt8 = 0
     private var scrollRemainder: (Double, Double) = (0, 0)
 
+    // 화면 가장자리 전환
+    enum Edge: String { case off, left, right }
+    var edge: Edge = Edge(rawValue: UserDefaults.standard.string(forKey: "edge") ?? "right") ?? .right {
+        didSet { UserDefaults.standard.set(edge.rawValue, forKey: "edge") }
+    }
+    private let enterThreshold = 120.0    // 맥북 화면 끝에서 이만큼 더 밀면 아이패드로 넘어간다
+    private let returnThreshold = 250.0   // 아이패드 화면의 맥북 쪽 끝에서 이만큼 더 밀면 돌아온다
+    private var enterPush = 0.0
+    private var virtualX = 0.0            // 아이패드 화면 안으로 들어간 거리(추정값)
+    private var returnPush = 0.0
+
+    /// 모든 디스플레이를 합친 영역의 왼쪽·오른쪽 끝 좌표
+    private func desktopBounds() -> (minX: Double, maxX: Double) {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        let rects = ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+        let minX = rects.map { Double($0.minX) }.min() ?? 0
+        let maxX = rects.map { Double($0.maxX) }.max() ?? 0
+        return (minX, maxX)
+    }
+
+    /// 맥북 모드에서 포인터가 가장자리를 계속 밀고 있는지 본다. 넘어가야 하면 true.
+    private func shouldEnter(event: CGEvent) -> Bool {
+        guard edge != .off, serial.isOpen, buttonsHeldOnMac == 0 else { enterPush = 0; return false }
+        let x = Double(event.location.x)
+        let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
+        let bounds = desktopBounds()
+        let atEdge = edge == .right ? x >= bounds.maxX - 1.5 : x <= bounds.minX + 0.5
+        let outward = edge == .right ? dx : -dx
+        if atEdge && outward > 0 {
+            enterPush += outward
+        } else if !atEdge || outward < 0 {
+            enterPush = 0
+        }
+        if enterPush >= enterThreshold { enterPush = 0; return true }
+        return false
+    }
+
+    /// 아이패드 모드에서 포인터 이동량으로 위치를 추정한다. 맥북으로 돌아가야 하면 true.
+    private func shouldReturn(dx: Int64) -> Bool {
+        guard edge != .off else { return false }
+        let inward = edge == .right ? Double(dx) : -Double(dx)
+        virtualX += inward
+        if virtualX < 0 {
+            returnPush += -virtualX
+            virtualX = 0
+        } else if inward > 0 {
+            returnPush = 0
+        }
+        return returnPush >= returnThreshold
+    }
+    private var buttonsHeldOnMac = 0
+
     func connectIfNeeded() {
         if serial.isOpen {
             // 장치가 뽑혔는지 확인
@@ -133,7 +188,10 @@ final class Bridge {
         }
     }
 
-    func setRemote(_ on: Bool) {
+    func setRemote(_ on: Bool, viaEdge: Bool = false) {
+        virtualX = viaEdge ? 0 : 600
+        returnPush = 0
+        enterPush = 0
         if on && !serial.isOpen {
             log("동글이 없어 아이패드 모드로 전환할 수 없음")
             NSSound.beep()
@@ -177,12 +235,28 @@ final class Bridge {
             }
         }
 
-        guard remote else { return Unmanaged.passUnretained(event) }
+        if !remote {
+            switch type {
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown: buttonsHeldOnMac += 1
+            case .leftMouseUp, .rightMouseUp, .otherMouseUp: buttonsHeldOnMac = max(0, buttonsHeldOnMac - 1)
+            case .mouseMoved:
+                if shouldEnter(event: event) {
+                    setRemote(true, viaEdge: true)
+                    return nil
+                }
+            default: break
+            }
+            return Unmanaged.passUnretained(event)
+        }
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let dx = event.getIntegerValueField(.mouseEventDeltaX)
             let dy = event.getIntegerValueField(.mouseEventDeltaY)
+            if type == .mouseMoved && buttons == 0 && shouldReturn(dx: dx) {
+                setRemote(false)
+                return nil
+            }
             if dx != 0 || dy != 0 { serial.send("M \(dx) \(dy)") }
         case .leftMouseDown: buttons |= 1; serial.send("B \(buttons)")
         case .leftMouseUp: buttons &= ~1; serial.send("B \(buttons)")
@@ -266,6 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var stateMenuItem: NSMenuItem!
     var timer: Timer?
     var tapStarted = false
+    var edgeItems: [NSMenuItem] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -276,6 +351,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let toggle = NSMenuItem(title: "맥북/아이패드 전환 (⌃⌥⌘P)", action: #selector(toggleRemote), keyEquivalent: "")
         toggle.target = self
         menu.addItem(toggle)
+        let edgeItem = NSMenuItem(title: "아이패드 위치 (가장자리 전환)", action: nil, keyEquivalent: "")
+        let edgeMenu = NSMenu()
+        for (title, value) in [("왼쪽", "left"), ("오른쪽", "right"), ("사용 안 함", "off")] {
+            let item = NSMenuItem(title: title, action: #selector(selectEdge(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            edgeMenu.addItem(item)
+        }
+        edgeItem.submenu = edgeMenu
+        menu.addItem(edgeItem)
+        edgeItems = edgeMenu.items
         let quit = NSMenuItem(title: "PadBridge 종료", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -324,9 +410,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem.button?.title = title
         stateMenuItem.title = detail
+        for item in edgeItems {
+            item.state = (item.representedObject as? String) == bridge.edge.rawValue ? .on : .off
+        }
     }
 
     @objc func toggleRemote() { bridge.setRemote(!bridge.remote) }
+
+    @objc func selectEdge(_ sender: NSMenuItem) {
+        if let value = sender.representedObject as? String, let edge = Bridge.Edge(rawValue: value) {
+            bridge.edge = edge
+            log("아이패드 위치: \(value)")
+            refresh()
+        }
+    }
 
     @objc func quit() {
         if bridge.remote { bridge.setRemote(false) }
