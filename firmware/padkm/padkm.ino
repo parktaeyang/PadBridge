@@ -20,7 +20,7 @@
 #include <host/ble_store.h>
 
 static const char *DEVICE_NAME = "PadKM";
-static const char *VERSION = "0.2";
+static const char *VERSION = "0.3";
 static const uint8_t REPORT_MOUSE = 1;
 static const uint8_t REPORT_KEYBOARD = 2;
 // 요청할 연결 간격 (1.25ms 단위): 9 = 11.25ms, 12 = 15ms
@@ -58,6 +58,20 @@ static BLEServer *server;
 static volatile bool connected = false, paired = false;
 static volatile uint16_t connHandle = 0;
 static volatile bool needAdvertise = false, needConnParams = false;
+// 진단용: 연결/끊김/인증 횟수와 마지막 결과
+static volatile uint32_t connCount = 0, discCount = 0, authCount = 0, connectedAt = 0;
+static volatile int lastAuthStatus = -1;
+static uint32_t secRetryCount = 0;
+static int lastSecRc = 0;
+
+// 콜백 플래그가 아니라 링크의 실제 암호화 상태를 읽는다.
+static bool linkState(bool *bonded) {
+  if (!connected) return false;
+  ble_gap_conn_desc d;
+  if (ble_gap_conn_find(connHandle, &d) != 0) return false;
+  if (bonded) *bonded = d.sec_state.bonded;
+  return d.sec_state.encrypted;
+}
 
 static int32_t accX = 0, accY = 0, accZ = 0, accH = 0;
 static uint8_t buttons = 0, lastButtons = 0;
@@ -73,12 +87,15 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *s, ble_gap_conn_desc *desc) override {
     connected = true;
     connHandle = desc->conn_handle;
+    connCount = connCount + 1;
+    connectedAt = millis();
     Serial.println("connected 1");
   }
   void onDisconnect(BLEServer *s, ble_gap_conn_desc *desc) override {
     connected = false;
     paired = false;
     needAdvertise = true;
+    discCount = discCount + 1;
     Serial.println("connected 0");
   }
 };
@@ -86,6 +103,8 @@ class ServerCallbacks : public BLEServerCallbacks {
 class SecurityCallbacks : public BLESecurityCallbacks {
   void onAuthenticationComplete(ble_gap_conn_desc *desc, int status) override {
     paired = (status == 0) && desc->sec_state.encrypted;
+    authCount = authCount + 1;
+    lastAuthStatus = status;
     if (paired) needConnParams = true;
     Serial.printf("paired %d status %d\n", paired ? 1 : 0, status);
   }
@@ -231,12 +250,19 @@ static void handle(const char *cmd) {
       demo = !demo;
       Serial.printf("demo %d\n", demo ? 1 : 0);
       break;
-    case '?':
-      Serial.printf("padkm %s paired %d connected %d demo %d | mouse ok %lu fail %lu rc %d | kbd ok %lu fail %lu rc %d cmd %lu leds %u\n",
+    case '?': {
+      bool bonded = false;
+      bool enc = linkState(&bonded);
+      Serial.printf("padkm %s paired %d connected %d demo %d | mouse ok %lu fail %lu rc %d | kbd ok %lu fail %lu rc %d cmd %lu leds %u"
+                    " | enc %d bonded %d conn %lu disc %lu auth %lu last %d secretry %lu rc %d up %lus\n",
                     VERSION, paired ? 1 : 0, connected ? 1 : 0, demo ? 1 : 0,
                     (unsigned long)okCount[0], (unsigned long)failCount[0], lastRc[0],
-                    (unsigned long)okCount[1], (unsigned long)failCount[1], lastRc[1], (unsigned long)kCmdCount, kbdLeds);
+                    (unsigned long)okCount[1], (unsigned long)failCount[1], lastRc[1], (unsigned long)kCmdCount, kbdLeds,
+                    enc ? 1 : 0, bonded ? 1 : 0, (unsigned long)connCount, (unsigned long)discCount,
+                    (unsigned long)authCount, lastAuthStatus, (unsigned long)secRetryCount, lastSecRc,
+                    (unsigned long)(millis() / 1000));
       break;
+    }
     case '!':
       ble_store_clear();
       Serial.println("bonds cleared");
@@ -328,8 +354,24 @@ void loop() {
     server->updateConnParams(connHandle, CONN_MIN, CONN_MAX, 0, CONN_TIMEOUT);
   }
 
-  static uint32_t lastReport = 0, demoStep = 0;
+  static uint32_t lastReport = 0, demoStep = 0, lastLinkCheck = 0, lastSecTry = 0;
   uint32_t now = millis();
+
+  // 1초마다 링크의 실제 암호화 상태를 확인한다. 인증 완료 콜백이 오지 않아도
+  // 암호화돼 있으면 전송을 풀고, 연결만 되고 암호화가 안 된 채면 다시 요청한다.
+  if (now - lastLinkCheck >= 1000) {
+    lastLinkCheck = now;
+    if (connected) {
+      if (linkState(nullptr)) {
+        if (!paired) { paired = true; needConnParams = true; Serial.println("paired 1 (link check)"); }
+      } else if (now - connectedAt >= 3000 && now - lastSecTry >= 5000) {
+        lastSecTry = now;
+        lastSecRc = ble_gap_security_initiate(connHandle);
+        secRetryCount++;
+        Serial.printf("security retry rc %d\n", lastSecRc);
+      }
+    }
+  }
   if (now - lastReport >= 15) {
     lastReport = now;
     if (demo && paired) {
